@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
+MAIN_PID=$$
 
 # Interactive Linux Xray installer.
 # Modes:
 #   1 direct  - VLESS+Reality -> freedom
-#   2 relay   - relay (VLESS+Reality -> SS) or landing (SS -> freedom)
+#   2 relay   - relay (VLESS -> SS/SOCKS5) or landing (SS -> freedom)
 
 XRAY_DIR="${XRAY_DIR:-/etc/xray}"
 XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
@@ -12,13 +14,25 @@ SERVICE_NAME="xray"
 WORK_DIR=""
 GENERATED_CONFIG=""
 CANDIDATE_CONFIG=""
+STAGE_DIR=""
 CANDIDATE_STATE=""
 PREVIOUS_CONFIG=""
 CREATION_LOCK=""
+PREVIOUS_SERVICE=""
+SERVICE_FILE=""
+SERVICE_WAS_PRESENT=0
+XRAY_WAS_PRESENT=0
+XRAY_INSTALLED=0
+INSTALL_COMMIT=0
+INSTALL_OK=0
+STATE_WAS_PRESENT=0
+SERVICE_WAS_ACTIVE=0
+SERVICE_ENABLED_BY_INSTALL=0
+CLIENT_EXPORT_STARTED=0
 XRAY_VERSION="${XRAY_VERSION:-}"
 PUBLIC_PORT="${PUBLIC_PORT:-}"
 LISTEN_PORT="${LISTEN_PORT:-}"
-SERVER_NAME="${SERVER_NAME:-apps.apple.com}"
+SERVER_NAME="${SERVER_NAME:-www.nvidia.com}"
 PUBLIC_HOST=""
 NODE_NAME=""
 
@@ -164,13 +178,28 @@ trusted_path() {
   done
 }
 validate_reality_server_name() {
-  case "$(printf '%s' "$SERVER_NAME" | tr '[:upper:]' '[:lower:]')" in
-    speed.cloudflare.com) ;;
-    *[Cc][Ll][Oo][Uu][Dd][Ff][Ll][Aa][Rr][Ee]*)
-      die "VLESS + Reality 的 SNI 仅允许 speed.cloudflare.com，其他 Cloudflare 域名禁止使用。" ;;
-  esac
-  printf '%s\n' "$SERVER_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]*$' ||
-    die "Reality SNI 格式无效。"
+  sni_valid "$SERVER_NAME" || die "Reality SNI 格式无效；Cloudflare 仅允许 speed.cloudflare.com。"
+}
+valid_number() {
+  case "$1" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+  [ "${#1}" -le 9 ]
+}
+valid_port() { valid_number "$1" && [ "$1" -gt 0 ] && [ "$1" -le 65535 ]; }
+socks_credential_valid() {
+  [ "${#1}" -ge 1 ] && [ "${#1}" -le 255 ] &&
+    ! printf '%s' "$1" | grep -q '[[:cntrl:]]'
+}
+# Reject an already-listening port before interrupting any working node.
+port_in_use() {
+  local listeners
+  if command -v ss >/dev/null 2>&1; then
+    listeners="$(ss -Hlnt "sport = :$1")" || die '无法读取系统 TCP 监听端口。'
+    [ -n "$listeners" ]
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1
+  else
+    die '缺少 ss，请安装 iproute2（Alpine: iproute2-ss；RPM: iproute）。'
+  fi
 }
 ask() {
   prompt="$1"
@@ -182,7 +211,7 @@ ask() {
   fi
   if ! IFS= read -r answer; then
     # ask() is commonly executed in $(...), so signal the parent shell too.
-    [ "${PPID:-}" -gt 1 ] 2>/dev/null && kill -TERM "$PPID" 2>/dev/null || true
+    kill -TERM "$MAIN_PID" 2>/dev/null || true
     exit 143
   fi
   printf "%s" "${answer:-$default}"
@@ -194,7 +223,7 @@ ask_port() {
     case "$value" in
       ''|*[!0-9]*) echo "请输入 1–65535 的端口号。" >&2; continue ;;
     esac
-    if [ "${#value}" -le 5 ] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ]; then
+    if valid_port "$value"; then
       printf "%s" "$value"
       return
     fi
@@ -214,9 +243,9 @@ ask_endpoint() {
   local value
   while :; do
     value="$(ask "$1" "${2:-}")"
-    printf '%s\n' "$value" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:-]*$' &&
+    valid_host "$value" &&
       { printf '%s' "$value"; return; }
-    echo "地址格式无效：只允许字母、数字、点、冒号、下划线和连字符。" >&2
+    echo "请输入有效 IPv4、IPv6（不加方括号）或完整域名。" >&2
   done
 }
 ask_secret() {
@@ -239,23 +268,54 @@ fetch_text() {
 }
 rand_hex() { openssl rand -hex "$1"; }
 rand_password() { openssl rand -base64 24 | tr -d '=+/'; }
+domain_valid() {
+  [ "${#1}" -le 253 ] || return 1
+  printf '%s\n' "$1" | LC_ALL=C grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$' || return 1
+  printf '%s\n' "$1" | awk -F. '{for(i=1;i<=NF;i++) if(length($i)>63) exit 1}'
+}
 sni_valid() {
+  domain_valid "$1" || return 1
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    speed.cloudflare.com) ;;
-    *[Cc][Ll][Oo][Uu][Dd][Ff][Ll][Aa][Rr][Ee]*) return 1 ;;
+    speed.cloudflare.com) return 0 ;;
+    *cloudflare*) return 1 ;;
   esac
-  printf '%s\n' "$1" | grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+}
+is_sni_discouraged() {
+  local host
+  host="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$host" in
+    *cloudflare*|*apple*|*icloud*|*microsoft*|bing.com|*.bing.com|*.cn|*.ru|*.ir) return 0 ;;
+  esac
+  return 1
+}
+warn_sni_risk() {
+  local host
+  host="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$host" in
+    *cloudflare*) echo "$host: 风险提示：Cloudflare 是共享 CDN 目标，异常回落可能转发到 CDN 边缘；不作为自动候选。" >&2 ;;
+    bing.com|*.bing.com) echo "$host: 风险提示：Bing 属于 Microsoft；虽未命中 Xray-core 的字面警告规则，仍不作为自动候选。" >&2 ;;
+    *apple*|*icloud*|*microsoft*|*.cn|*.ru|*.ir)
+      echo "$host: Xray-core 会对此 SNI 输出增加 IP 封锁风险的警告；不作为自动候选。" >&2 ;;
+  esac
 }
 probe_sni() {
-  local host="$1" log="$WORK_DIR/sni-probe.txt" cert_hex cert_bytes speed
-  # Probe with X25519 and leave headroom below older REALITY's 8192-byte buffer.
+  local host log cert_hex cert_bytes sample timings elapsed total=0 ip code priority=0
+  host="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  warn_sni_risk "$host"
+  sni_valid "$host" || { echo "$host: 域名无效；Cloudflare 仅允许 speed.cloudflare.com。" >&2; return 1; }
+  log="${SNI_PROBE_LOG:-$WORK_DIR/sni-probe.txt}"
+  for tool in timeout openssl curl; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "缺少 SNI 检查依赖: $tool" >&2; return 1; }
+  done
   timeout 10 openssl s_client -connect "$host:443" -servername "$host" \
-    -tls1_3 -groups X25519 -alpn h2 -verify_hostname "$host" \
+    -tls1_3 -groups X25519 -alpn h2 -status -verify_hostname "$host" \
     -verify_return_error -msg < /dev/null > "$log" 2>&1 || true
   if ! grep -q 'ALPN protocol: h2' "$log" ||
      ! grep -q 'Verify return code: 0 (ok)' "$log" ||
      ! grep -Eq '^<<< .*Finished' "$log"; then
-    echo "$host: 未通过 TLS 1.3 / H2 / 证书校验或连接超时。" >&2
+    echo "$host: TLS 1.3 / X25519 / H2 / 证书检查失败或超时。" >&2
+    echo "OpenSSL: $(openssl version)" >&2
+    grep -E 'verify error|Verification error|error:|errno=|unknown option|Unknown option' "$log" | head -n 2 >&2 || true
     return 1
   fi
   cert_hex="$(awk '/^<<< .*], Certificate$/ {
@@ -263,48 +323,70 @@ probe_sni() {
       v=$(i+1); gsub(/[^0-9a-fA-F]/,"",v); print v; exit
     }
   }' "$log")"
-  case "$cert_hex" in ''|*[!0-9a-fA-F]*) echo "$host: 无法检查证书消息大小，跳过。" >&2; return 1 ;; esac
+  case "$cert_hex" in
+    ''|*[!0-9a-fA-F]*)
+      echo "$host: 无法判断证书消息大小；$(openssl version)。未放宽验证。" >&2
+      return 1 ;;
+  esac
   cert_bytes="$(printf '%d' "0x$cert_hex")"
-  if [ "$cert_bytes" -gt 7000 ]; then
-    echo "$host: 证书消息 ${cert_bytes} 字节，超过保守阈值 7000，跳过。" >&2
-    return 1
-  fi
-  speed="$(curl --noproxy '*' --connect-timeout 5 --max-time 10 \
-      --tlsv1.3 --tls-max 1.3 -sS -o /dev/null -w '%{time_appconnect}' \
-      "https://$host/" 2>/dev/null)" || {
-        echo "$host: HTTPS 测速失败，跳过。" >&2; return 1;
-      }
-  printf '%s\n' "$speed" | grep -Eq '^[0-9]+\.[0-9]+$' || return 1
-  echo "$host: 通过；TLS 建连 ${speed}s；证书消息 ${cert_bytes} 字节。" >&2
-  printf '%s\t%s\n' "$speed" "$host"
+  [ "$cert_bytes" -le 16384 ] || {
+    echo "$host: Certificate 握手消息 ${cert_bytes} 字节，超过筛选上限 16384。" >&2; return 1;
+  }
+  sample=0
+  while [ "$sample" -lt 3 ]; do
+    timings="$(curl --noproxy '*' --connect-timeout 5 --max-time 8 \
+      --tlsv1.3 --tls-max 1.3 -sS -o /dev/null \
+      -w '%{time_appconnect}\t%{remote_ip}\t%{http_code}' "https://$host/" 2>>"$log")" || {
+      echo "$host: 第 $((sample+1)) 次 HTTPS 测量失败。" >&2; tail -n 2 "$log" >&2; return 1;
+    }
+    code="$(printf '%s\n' "$timings" | cut -f3)"
+    case "$code" in
+      2[0-9][0-9]) ;;
+      3[0-9][0-9]) priority=1 ;;
+      *) echo "$host: HTTPS 返回 $code，目标异常或拒绝访问，不推荐使用。" >&2; return 1 ;;
+    esac
+    elapsed="$(printf '%s\n' "$timings" | cut -f1)"
+    printf '%s\n' "$elapsed" | grep -Eq '^[0-9]+\.[0-9]+$' || return 1
+    total="$(awk -v a="$total" -v b="$elapsed" 'BEGIN {printf "%.6f",a+b}')"
+    sample=$((sample+1))
+  done
+  elapsed="$(awk -v n="$total" 'BEGIN {printf "%.6f",n/3}')"
+  ip="$(printf '%s\n' "$timings" | cut -f2)"
+  code="$(printf '%s\n' "$timings" | cut -f3)"
+  echo "$host: 通过；三次平均 TLS 建连 ${elapsed}s；IP $ip；HTTP $code；证书 ${cert_bytes} 字节。" >&2
+  printf '%s\t%s\t%s\n' "$elapsed" "$host" "$priority"
 }
 choose_reality_sni() {
-  local mode host selected choice recommended index
-  command -v timeout >/dev/null 2>&1 || die "缺少 timeout，请安装 BusyBox。"
-  echo "Reality 目标/SNI：默认 $SERVER_NAME；Cloudflare 仅允许 speed.cloudflare.com。"
-  mode="$(ask '1. 使用默认目标  2. 测试候选网站并推荐  3. 手动输入 SNI' 1)"
+  local mode host selected choice recommended index jobs
+  SERVER_NAME="$(printf '%s' "$SERVER_NAME" | tr '[:upper:]' '[:lower:]')"
+  echo "Reality 目标/SNI：默认 $SERVER_NAME；Cloudflare 与 Xray-core 风险域名不进入自动候选。"
+  mode="$(ask '1. 检查默认目标  2. 并行测试候选并推荐  3. 手动输入 SNI' 1)"
   case "$mode" in
     1)
-      if sni_valid "$SERVER_NAME" && probe_sni "$SERVER_NAME" > "$WORK_DIR/sni-results.tsv"; then
-        return
-      fi
-      echo "默认目标未通过检查，请选择其他候选。"
-      ;;
+      if is_sni_discouraged "$SERVER_NAME"; then
+        warn_sni_risk "$SERVER_NAME"
+        echo "当前目标不作为默认选择，开始测试非风险候选。"
+      elif probe_sni "$SERVER_NAME" > "$WORK_DIR/sni-results.tsv"; then return
+      else echo "默认目标未通过检查，开始测试其他候选。"; fi ;;
     2|3) ;;
     *) die "SNI 模式只能是 1、2 或 3。" ;;
   esac
   case "$mode" in
     1|2)
       : > "$WORK_DIR/sni-results.tsv"
-      # These are candidates, not a permanent compatibility allowlist.
-      for host in apps.apple.com speed.cloudflare.com www.bing.com www.amazon.com www.yahoo.com www.samsung.com www.nvidia.com; do
-        probe_sni "$host" >> "$WORK_DIR/sni-results.tsv" || true
+      echo "正在并行检查 6 个候选，每个测量三次；最多约 40 秒。"
+      index=0; jobs=""
+      for host in www.amazon.com www.yahoo.com www.samsung.com www.nvidia.com www.mozilla.org www.wikipedia.org; do
+        index=$((index+1))
+        (SNI_PROBE_LOG="$WORK_DIR/sni-probe-$index.txt"; probe_sni "$host" >> "$WORK_DIR/sni-results.tsv") &
+        jobs="$jobs $!"
       done
-      sort -n "$WORK_DIR/sni-results.tsv" > "$WORK_DIR/sni-ranked.tsv"
+      for index in $jobs; do wait "$index" || true; done
+      LC_ALL=C sort -k3,3n -k1,1n "$WORK_DIR/sni-results.tsv" > "$WORK_DIR/sni-ranked.tsv"
       if [ -s "$WORK_DIR/sni-ranked.tsv" ]; then
         recommended="$(awk 'NR==1 {print $2}' "$WORK_DIR/sni-ranked.tsv")"
-        echo "推荐: ${recommended}（本轮通过检查且 TLS 建连最快，不代表端到端代理延迟最佳）。"
-        awk '{printf "  %d. %s (%ss)\n", NR, $2, $1}' "$WORK_DIR/sni-ranked.tsv"
+        echo "按当前网络排序第一: $recommended（优先 HTTP 正常响应，再比较三次平均 TLS 时间；排序不检查目标 ASN/CDN，也不代表客户端端到端速度）。"
+        awk '{printf "  %d. %s (%ss, %s)\n",NR,$2,$1,($3==0?"正常响应":"重定向")}' "$WORK_DIR/sni-ranked.tsv"
         echo "  0. 手动输入"
         while :; do
           choice="$(ask '选择候选编号' 1)"
@@ -314,29 +396,149 @@ choose_reality_sni() {
             *)
               selected="$(awk -v n="$choice" 'NR==n {print $2}' "$WORK_DIR/sni-ranked.tsv")"
               if [ -n "$selected" ]; then SERVER_NAME="$selected"; return; fi
-              echo "编号无效。"
-              ;;
+              echo "编号无效。" ;;
           esac
         done
       else
-        echo "没有候选通过检查，请手动输入并测试。"
-      fi
-      ;;
-    3) ;;
+        echo "没有候选通过检查，请手动输入其他目标。"
+      fi ;;
   esac
   while :; do
-    host="$(ask '自定义 SNI 域名（目标同为此域名:443）' "$SERVER_NAME")"
-    if ! sni_valid "$host"; then
-      echo "请输入有效域名，不能使用 IP、通配符；Cloudflare 仅允许 speed.cloudflare.com。"
-      continue
-    fi
-    if probe_sni "$host" > "$WORK_DIR/sni-results.tsv"; then
-      SERVER_NAME="$host"
-      return
-    fi
+    host="$(ask '自定义 SNI 域名（目标同为此域名:443）' "$SERVER_NAME" | tr '[:upper:]' '[:lower:]')"
+    if probe_sni "$host" > "$WORK_DIR/sni-results.tsv"; then SERVER_NAME="$host"; return; fi
     echo "目标未通过检查，请换一个域名。"
   done
 }
+
+uri() { jq -rn --arg v "$1" '$v | @uri'; }
+valid_host() {
+  case "$1" in
+    *:*) printf '%s\n' "$1" | awk -F: '
+      /[^0-9a-fA-F:]/ || /:::/ {exit 1}
+      {n=split($0,a,"::"); if(n>2 || NF<3 || NF>9) exit 1;
+       groups=0; for(i=1;i<=NF;i++) {if(length($i)>4) exit 1; if($i!="") groups++}
+       if(n==1 && groups!=8) exit 1; if(n==2 && groups>=8) exit 1;
+       if(n==1 && ($1=="" || $NF=="")) exit 1;
+       if(n==2 && substr($0,1,1)==":" && substr($0,1,2)!="::") exit 1;
+       if(n==2 && substr($0,length($0),1)==":" && substr($0,length($0)-1)!="::") exit 1; }' ;;
+    *[!0-9.]* ) [ "$1" = localhost ] || domain_valid "$1" ;;
+    *) printf '%s\n' "$1" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=NF;i++) if($i=="" || $i>255 || (length($i)>1 && substr($i,1,1)=="0")) exit 1}' ;;
+  esac
+}
+
+# Build an outbound from one server inbound; never export private keys or server-only fields.
+client_outbound() {
+  local inbound="$1" host="$2" port="$3" public="" private security network
+  valid_host "$host" || die "客户端地址无效。"
+  valid_port "$port" || die "客户端端口无效。"
+  security="$(printf '%s' "$inbound" | jq -r '.streamSettings.security // "none"')"
+  network="$(printf '%s' "$inbound" | jq -r '.streamSettings.network // "raw"')"
+  case "$network" in raw|tcp|xhttp|grpc) ;; *) die "不支持导出此传输: $network；未转换成 TCP。" ;; esac
+  if [ "$security" = reality ]; then
+    private="$(printf '%s' "$inbound" | jq -er '.streamSettings.realitySettings.privateKey')"
+    public="$("$XRAY_BIN" x25519 -i "$private" | awk -F: '
+      {key=tolower($1);gsub(/[[:space:]()]/,"",key)}
+      key=="publickey" || key=="passwordpublickey" || key=="password" {
+        gsub(/[[:space:]]/,"",$2);print $2;exit}')"
+    printf '%s\n' "$public" | grep -Eq '^[A-Za-z0-9_-]{43}$' || die "无法推导有效 Reality 公钥。"
+  fi
+  printf '%s\n' "$inbound" | jq -e --arg host "$host" --argjson port "$port" --arg public "$public" '
+    if .protocol=="shadowsocks" then
+      if (.settings.method // "")=="" or (.settings.password // "")=="" then error("Not a single-password SS node") else
+      {tag:"proxy",protocol,settings:{servers:[{address:$host,port:$port,method:.settings.method,password:.settings.password}]}} end
+    elif .protocol=="vless" then
+      if (.settings.clients|length)!=1 then error("Select a single-credential node") else . end |
+      . as $i | (.streamSettings // {}) as $s |
+      {tag:"proxy",protocol:"vless",settings:{vnext:[{address:$host,port:$port,
+        users:[{id:$i.settings.clients[0].id,encryption:"none"} +
+          (if ($i.settings.clients[0].flow // "")!="" then {flow:$i.settings.clients[0].flow} else {} end)]}]},
+       streamSettings:({network:($s.network // "raw"),security:($s.security // "none")} +
+        (if $s.security=="reality" then {realitySettings:{serverName:$s.realitySettings.serverNames[0],
+          fingerprint:"chrome",publicKey:$public,shortId:($s.realitySettings.shortIds[0] // "")}}
+         elif $s.security=="tls" then {tlsSettings:{serverName:$s.tlsSettings.serverName,fingerprint:"chrome",alpn:($s.tlsSettings.alpn // ["h2","http/1.1"])}}
+         else error("Refusing unencrypted VLESS export") end) +
+        (if $s.network=="xhttp" then {xhttpSettings:($s.xhttpSettings // {path:"/",mode:"auto"})}
+         elif $s.network=="grpc" then {grpcSettings:($s.grpcSettings // {})} else {} end))}
+    else error("Unsupported protocol") end'
+}
+client_link() {
+  local outbound="$1" name="$2" host port id flow security sni public sid network query method password userinfo
+  host="$(printf '%s' "$outbound" | jq -r '(.settings.vnext // .settings.servers)[0].address')"
+  port="$(printf '%s' "$outbound" | jq -r '(.settings.vnext // .settings.servers)[0].port')"
+  case "$host" in *:*) host="[$host]" ;; esac
+  if [ "$(printf '%s' "$outbound" | jq -r '.protocol')" = shadowsocks ]; then
+    method="$(printf '%s' "$outbound" | jq -r '.settings.servers[0].method')"
+    password="$(printf '%s' "$outbound" | jq -r '.settings.servers[0].password')"
+    case "$method" in
+      2022-*) userinfo="$(uri "$method"):$(uri "$password")" ;;
+      *) userinfo="$(printf '%s' "$method:$password" | base64 | tr '+/' '-_' | tr -d '\n=')" ;;
+    esac
+    printf 'ss://%s@%s:%s#%s\n' "$userinfo" "$host" "$port" "$(uri "$name")"
+    return
+  fi
+  id="$(printf '%s' "$outbound" | jq -r '.settings.vnext[0].users[0].id')"
+  flow="$(printf '%s' "$outbound" | jq -r '.settings.vnext[0].users[0].flow // ""')"
+  security="$(printf '%s' "$outbound" | jq -r '.streamSettings.security')"
+  network="$(printf '%s' "$outbound" | jq -r '.streamSettings.network')"
+  [ "$network" != raw ] || network=tcp
+  query="encryption=none&security=$security&type=$network&fp=chrome"
+  [ -z "$flow" ] || query="$query&flow=$(uri "$flow")"
+  if [ "$security" = reality ]; then
+    sni="$(printf '%s' "$outbound" | jq -r '.streamSettings.realitySettings.serverName')"
+    public="$(printf '%s' "$outbound" | jq -r '.streamSettings.realitySettings.publicKey')"
+    sid="$(printf '%s' "$outbound" | jq -r '.streamSettings.realitySettings.shortId')"
+    query="$query&sni=$(uri "$sni")&pbk=$(uri "$public")&sid=$(uri "$sid")"
+  else
+    sni="$(printf '%s' "$outbound" | jq -r '.streamSettings.tlsSettings.serverName')"
+    query="$query&sni=$(uri "$sni")&alpn=h2%2Chttp%2F1.1"
+  fi
+  case "$network" in
+    xhttp)
+      query="$query&path=$(uri "$(printf '%s' "$outbound" | jq -r '.streamSettings.xhttpSettings.path // "/"')")&mode=$(uri "$(printf '%s' "$outbound" | jq -r '.streamSettings.xhttpSettings.mode // "auto"')")"
+      host="$(printf '%s' "$outbound" | jq -r '.streamSettings.xhttpSettings.host // ""')"
+      [ -z "$host" ] || query="$query&host=$(uri "$host")"
+      if printf '%s' "$outbound" | jq -e '.streamSettings.xhttpSettings.extra!=null' >/dev/null; then
+        query="$query&extra=$(uri "$(printf '%s' "$outbound" | jq -c '.streamSettings.xhttpSettings.extra')")"
+      fi ;;
+    grpc) query="$query&serviceName=$(uri "$(printf '%s' "$outbound" | jq -r '.streamSettings.grpcSettings.serviceName // ""')")" ;;
+  esac
+  host="$(printf '%s' "$outbound" | jq -r '.settings.vnext[0].address')"
+  case "$host" in *:*) host="[$host]" ;; esac
+  printf 'vless://%s@%s:%s?%s#%s\n' "$(uri "$id")" "$host" "$port" "$query" "$(uri "$name")"
+}
+render_client() {
+  local format="$1" outbound="$2" name="$3"
+  case "$format" in
+    uri) client_link "$outbound" "$name" ;;
+    subscription) client_link "$outbound" "$name" | base64 | tr -d '\n'; printf '\n' ;;
+    xray)
+      printf '%s\n' "$outbound" | jq '{log:{loglevel:"warning"},inbounds:[{tag:"local",listen:"127.0.0.1",port:10808,protocol:"socks",settings:{auth:"noauth",udp:true}}],outbounds:[.]}' ;;
+    singbox|mihomo)
+      printf '%s\n' "$outbound" | jq -e --arg format "$format" --arg name "$name" '
+        . as $o | (.settings.vnext // .settings.servers)[0] as $v |
+        (.streamSettings // {}) as $s |
+        if $s.network=="xhttp" then error("XHTTP: use Xray JSON or URI; conversion to TCP is forbidden") else . end |
+        if $format=="singbox" then
+          (if .protocol=="shadowsocks" then {type:"shadowsocks",tag:"proxy",server:$v.address,server_port:$v.port,method:$v.method,password:$v.password}
+           else {type:"vless",tag:"proxy",server:$v.address,server_port:$v.port,uuid:$v.users[0].id} +
+            (if ($v.users[0].flow // "")!="" then {flow:$v.users[0].flow} else {} end) +
+            {tls:({enabled:true,server_name:($s.realitySettings.serverName // $s.tlsSettings.serverName),utls:{enabled:true,fingerprint:"chrome"}} +
+              (if $s.security=="reality" then {reality:{enabled:true,public_key:$s.realitySettings.publicKey,short_id:$s.realitySettings.shortId}} else {} end))} +
+            (if $s.network=="grpc" then {transport:{type:"grpc",service_name:($s.grpcSettings.serviceName // "")}} else {} end) end) as $proxy |
+          {log:{level:"warn"},inbounds:[{type:"mixed",tag:"local",listen:"127.0.0.1",listen_port:10808}],outbounds:[$proxy],route:{final:"proxy"}}
+        else
+          (if .protocol=="shadowsocks" then {name:$name,type:"ss",server:$v.address,port:$v.port,cipher:$v.method,password:$v.password,udp:true}
+           else {name:$name,type:"vless",server:$v.address,port:$v.port,uuid:$v.users[0].id,udp:true,tls:true,
+             servername:($s.realitySettings.serverName // $s.tlsSettings.serverName),"client-fingerprint":"chrome",network:(if $s.network=="grpc" then "grpc" else "tcp" end)} +
+             (if ($v.users[0].flow // "")!="" then {flow:$v.users[0].flow} else {} end) +
+             (if $s.security=="reality" then {"reality-opts":{"public-key":$s.realitySettings.publicKey,"short-id":$s.realitySettings.shortId,"support-x25519mlkem768":true}} else {} end) +
+             (if $s.network=="grpc" then {"grpc-opts":{"grpc-service-name":($s.grpcSettings.serviceName // "")}} else {} end) end) as $proxy |
+          {"mixed-port":10808,"allow-lan":false,mode:"rule",proxies:[$proxy],"proxy-groups":[{name:"PROXY",type:"select",proxies:[$name]}],rules:["MATCH,PROXY"]}
+        end' ;;
+    *) die "格式无效，可用 uri / subscription / xray / singbox / mihomo。" ;;
+  esac
+}
+
 reality_key_field() {
   awk -F ':' -v field="$1" '
     {
@@ -362,7 +564,37 @@ detect_public_host() {
   printf "%s" "$public_host"
 }
 
+rollback_install() {
+  if [ "$CLIENT_EXPORT_STARTED" -eq 1 ]; then rm -f "$XRAY_DIR/client-${NODE_NAME}.json"; fi
+  echo '安装未完成，正在恢复配置、状态与服务。' >&2
+  service_action "$SERVICE_NAME" stop >/dev/null 2>&1 || true
+  if [ -n "$PREVIOUS_CONFIG" ]; then cp -p "$PREVIOUS_CONFIG" "$XRAY_DIR/config.json";
+  else rm -f "$XRAY_DIR/config.json"; fi
+  if [ "$STATE_WAS_PRESENT" -eq 1 ]; then cp -p "$WORK_DIR/previous-state" "$XRAY_DIR/manager-state.json";
+  else rm -f "$XRAY_DIR/manager-state.json"; fi
+  if [ "$SERVICE_WAS_PRESENT" -eq 1 ]; then cp -p "$PREVIOUS_SERVICE" "$SERVICE_FILE";
+  else
+    if [ "$SERVICE_ENABLED_BY_INSTALL" -eq 1 ]; then
+      if [ "$INIT" = systemd ]; then systemctl disable "$SERVICE_NAME" >/dev/null 2>&1;
+      else rc-update del "$SERVICE_NAME" default >/dev/null 2>&1; fi
+    fi
+    rm -f "$SERVICE_FILE"
+  fi
+  [ "$INIT" != systemd ] || systemctl daemon-reload
+  if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+    if service_action "$SERVICE_NAME" restart && sleep 1 && service_action "$SERVICE_NAME" status >/dev/null 2>&1; then
+      echo '原配置与状态已恢复，原服务已恢复运行。' >&2
+    else echo '原文件已恢复，但服务仍未恢复运行，请检查服务日志。' >&2; fi
+  else echo '原文件与原服务停止状态已恢复。' >&2; fi
+}
 cleanup() {
+  local result=$?
+  trap - EXIT
+  set +e
+  if [ "$INSTALL_COMMIT" -eq 1 ] && [ "$INSTALL_OK" -ne 1 ]; then rollback_install; fi
+  if [ "$XRAY_INSTALLED" -eq 1 ] && [ "$INSTALL_OK" -ne 1 ]; then
+    [ "$XRAY_WAS_PRESENT" -eq 1 ] || rm -f "$XRAY_BIN"
+  fi
   if [ -n "$WORK_DIR" ]; then
     rm -f "$WORK_DIR/release.json"
     rm -f "$WORK_DIR/xray.zip"
@@ -373,17 +605,30 @@ cleanup() {
     rm -f "$WORK_DIR/time-probe.conf"
     rm -f "$WORK_DIR/time-probe.log"
     rm -f "$WORK_DIR/sni-probe.txt"
+    rm -f "$WORK_DIR/sni-probe-1.txt"
+    rm -f "$WORK_DIR/sni-probe-2.txt"
+    rm -f "$WORK_DIR/sni-probe-3.txt"
+    rm -f "$WORK_DIR/sni-probe-4.txt"
+    rm -f "$WORK_DIR/sni-probe-5.txt"
+    rm -f "$WORK_DIR/sni-probe-6.txt"
     rm -f "$WORK_DIR/sni-results.tsv"
     rm -f "$WORK_DIR/sni-ranked.tsv"
     rm -f "$WORK_DIR/filter-state.json"
     rm -f "$WORK_DIR/filtered-config.json"
     rm -f "$WORK_DIR/public-ip"
+    rm -f "$WORK_DIR/previous-service"
+    rm -f "$WORK_DIR/previous-state"
+    rm -f "$WORK_DIR/cert-public.pem"
+    rm -f "$WORK_DIR/key-public.pem"
+    rm -f "$WORK_DIR/client.json"
     rmdir "$WORK_DIR" 2>/dev/null || true
   fi
   [ -z "$CANDIDATE_CONFIG" ] || rm -f "$CANDIDATE_CONFIG"
   [ -z "$CANDIDATE_STATE" ] || rm -f "$CANDIDATE_STATE"
+  [ -z "$STAGE_DIR" ] || rmdir "$STAGE_DIR" 2>/dev/null || true
   [ -z "$PREVIOUS_CONFIG" ] || rm -f "$PREVIOUS_CONFIG"
   [ -z "$CREATION_LOCK" ] || rmdir "$CREATION_LOCK" 2>/dev/null || true
+  exit "$result"
 }
 trap cleanup EXIT
 # Convert interrupts into a normal shell exit so the EXIT cleanup removes the
@@ -397,9 +642,9 @@ install_deps() {
   check_system_time
   mkdir -p "$XRAY_DIR"
   case "$PKG" in
-    apk) install_packages ca-certificates wget curl unzip openssl jq libstdc++ libgcc coreutils ;;
-    apt) install_packages ca-certificates wget curl unzip openssl jq libstdc++6 libgcc-s1 coreutils procps ;;
-    dnf) install_packages ca-certificates wget curl unzip openssl jq libstdc++ libgcc coreutils procps-ng ;;
+    apk) install_packages ca-certificates wget curl unzip openssl jq libstdc++ libgcc coreutils iproute2-ss ;;
+    apt) install_packages ca-certificates wget curl unzip openssl jq libstdc++6 libgcc-s1 coreutils procps iproute2 ;;
+    dnf) install_packages ca-certificates wget curl unzip openssl jq libstdc++ libgcc coreutils procps-ng iproute ;;
   esac
   if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates; else update-ca-trust; fi
   PUBLIC_HOST="$(detect_public_host)"
@@ -567,14 +812,26 @@ download_xray() {
   verify_xray_archive
   unzip -oq "$WORK_DIR/xray.zip" xray -d "$WORK_DIR"
   mkdir -p "${XRAY_BIN%/*}"
+  XRAY_INSTALLED=1
   install -m 0755 "$WORK_DIR/xray" "$XRAY_BIN"
   "$XRAY_BIN" version | head -n1
 }
 
+service_file_path() {
+  if [ "$INIT" = systemd ]; then SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service";
+  else SERVICE_FILE="/etc/init.d/${SERVICE_NAME}"; fi
+}
 write_service() {
+  if [ "$SERVICE_WAS_PRESENT" -eq 1 ]; then
+    grep -F "$XRAY_BIN" "$SERVICE_FILE" >/dev/null && grep -F "$XRAY_DIR/config.json" "$SERVICE_FILE" >/dev/null ||
+      die '已有 Xray 服务使用其他程序/配置路径，未自动覆盖。'
+    echo '复用已有服务文件。'
+    return
+  fi
   if [ "$INIT" = systemd ]; then
-    trusted_path "/etc/systemd/system/${SERVICE_NAME}.service" file
-    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+    SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+    trusted_path "$SERVICE_FILE" file
+    cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Xray proxy service
 After=network-online.target
@@ -588,13 +845,13 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 644 "/etc/systemd/system/${SERVICE_NAME}.service"
+    chmod 644 "$SERVICE_FILE"
     systemctl daemon-reload
-    service_enable "$SERVICE_NAME"
     return
   fi
-  trusted_path "/etc/init.d/${SERVICE_NAME}" file
-  cat > "/etc/init.d/${SERVICE_NAME}" <<EOF
+  SERVICE_FILE="/etc/init.d/${SERVICE_NAME}"
+  trusted_path "$SERVICE_FILE" file
+  cat > "$SERVICE_FILE" <<EOF
 #!/sbin/openrc-run
 command="${XRAY_BIN}"
 command_args="run -config ${XRAY_DIR}/config.json"
@@ -604,114 +861,141 @@ output_log="/dev/null"
 error_log="/dev/null"
 depend() { need net; }
 EOF
-  chmod 0755 "/etc/init.d/${SERVICE_NAME}"
-  rc-update add "$SERVICE_NAME" default >/dev/null
+  chmod 0755 "$SERVICE_FILE"
 }
 
-make_vless_config() {
-  local role="$1"
-  local uuid keys private public short_id ss_address ss_port ss_password
-  uuid="$("$XRAY_BIN" uuid)"
-  keys="$("$XRAY_BIN" x25519)"
-  private="$(printf '%s\n' "$keys" | reality_key_field private)"
-  public="$(printf '%s\n' "$keys" | reality_key_field public)"
-  printf '%s\n' "$private" | grep -Eq '^[A-Za-z0-9_-]{43}$' ||
-    die "未提取到有效 Reality 私钥，已停止；请检查 xray x25519 输出格式，不要公开私钥。"
-  printf '%s\n' "$public" | grep -Eq '^[A-Za-z0-9_-]{43}$' ||
-    die "未提取到有效 Reality 公钥，已停止；请检查 xray x25519 输出格式。"
-  short_id="$(rand_hex 8)"
-  if [ "$role" = relay ]; then
-    echo "上游落地协议: Shadowsocks，aes-128-gcm；请先部署落地节点。"
-    ss_address="$(ask_endpoint '落地节点公网 IP/域名')"
-    ss_port="$(ask_port '落地节点对外 SS 端口（NAT 时填写外部映射端口）')"
-    ss_password="$(ask_secret '落地节点生成的 SS 密码')"
-    [ -n "$ss_password" ] || die "SS 密码不能为空"
-    cat > "$GENERATED_CONFIG" <<EOF
-{
-  "log": {"loglevel": "warning"},
-  "inbounds": [{
-    "tag": "${NODE_NAME}",
-    "listen": "0.0.0.0",
-    "port": ${LISTEN_PORT},
-    "protocol": "vless",
-    "settings": {"clients": [{"id": "${uuid}", "flow": "xtls-rprx-vision"}], "decryption": "none"},
-    "streamSettings": {
-      "network": "raw",
-      "security": "reality",
-      "realitySettings": {
-        "show": false,
-        "dest": "${SERVER_NAME}:443",
-        "xver": 0,
-        "serverNames": ["${SERVER_NAME}"],
-        "privateKey": "${private}",
-        "shortIds": ["${short_id}"]
-      }
-    }
-  }],
-  "outbounds": [{
-    "protocol": "shadowsocks",
-    "settings": {"servers": [{
-      "address": "${ss_address}",
-      "port": ${ss_port},
-      "method": "aes-128-gcm",
-      "password": "${ss_password}"
-    }]}
-  }]
+choose_transport() {
+  local choice
+  choice="$(ask '传输: 1. TCP + Reality + Vision  2. XHTTP + Reality  3. gRPC + Reality  4. XHTTP + TLS（自有证书）' 1)"
+  SECURITY=reality; TRANSPORT=raw; FLOW=xtls-rprx-vision
+  case "$choice" in
+    1) protocol_name='VLESS + Reality (TCP / Vision)' ;;
+    2) TRANSPORT=xhttp; FLOW=''; protocol_name='VLESS + XHTTP + Reality' ;;
+    3) TRANSPORT=grpc; FLOW=''; protocol_name='VLESS + gRPC + Reality' ;;
+    4) TRANSPORT=xhttp; FLOW=''; SECURITY=tls; protocol_name='VLESS + XHTTP + TLS' ;;
+    *) die "传输只能选择 1–4。" ;;
+  esac
 }
-EOF
+configure_transport() {
+  XHTTP_PATH=''; XHTTP_MODE=auto; GRPC_SERVICE=''
+  case "$TRANSPORT" in
+    xhttp)
+      while :; do
+        XHTTP_PATH="$(ask 'XHTTP 路径（以 / 开头，建议保留随机默认值）' "/$(rand_hex 12)")"
+        printf '%s\n' "$XHTTP_PATH" | grep -Eq '^/[A-Za-z0-9/_-]+$' && break
+        echo '路径只允许 /、字母、数字、下划线和连字符。'
+      done
+      XHTTP_MODE="$(ask 'XHTTP 模式: auto / packet-up / stream-up / stream-one' auto)"
+      case "$XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) die 'XHTTP 模式无效。' ;; esac
+      echo 'XHTTP 使用自身复用；不启用 Vision flow。' ;;
+    grpc)
+      GRPC_SERVICE="$(ask 'gRPC serviceName' "grpc$(rand_hex 6)")"
+      printf '%s\n' "$GRPC_SERVICE" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$' || die 'gRPC serviceName 无效。' ;;
+  esac
+}
+configure_tls() {
+  local resolved
+  while :; do
+    SERVER_NAME="$(ask '你持有证书的域名（客户端 TLS SNI）' | tr '[:upper:]' '[:lower:]')"
+    domain_valid "$SERVER_NAME" && break
+    echo '请输入完整域名，不能使用 IP 或通配符。'
+  done
+  TLS_CERT="$(ask '完整证书链文件绝对路径（PEM）')"
+  TLS_KEY="$(ask '证书私钥文件绝对路径（PEM，无密码）')"
+  for resolved in "$TLS_CERT" "$TLS_KEY"; do
+    case "$resolved" in /*) ;; *) die '证书和私钥必须是绝对路径。' ;; esac
+    # ACME live/ symlinks are valid for renewal; validate their root-owned target and parent.
+    trusted_path "${resolved%/*}" dir
+    trusted_path "$(readlink -f "$resolved")" file
+    [ -r "$resolved" ] || die "无法读取证书文件: $resolved"
+  done
+  openssl x509 -in "$TLS_CERT" -noout -checkend 0 >/dev/null || die '证书已过期或不是有效 PEM。'
+  openssl x509 -in "$TLS_CERT" -noout -checkhost "$SERVER_NAME" | grep -q 'does match certificate' || die '证书不匹配所填域名。'
+  openssl x509 -in "$TLS_CERT" -pubkey -noout > "$WORK_DIR/cert-public.pem"
+  openssl pkey -in "$TLS_KEY" -passin pass: -pubout > "$WORK_DIR/key-public.pem" 2>/dev/null || die '私钥无效或需要密码。'
+  cmp -s "$WORK_DIR/cert-public.pem" "$WORK_DIR/key-public.pem" || die '证书和私钥不匹配。'
+  echo '使用已有证书；请保留证书续期任务，并在续期后重启 Xray。'
+}
+choose_ss_method() {
+  SS_METHOD="$(ask 'SS 加密方式: aes-128-gcm / chacha20-ietf-poly1305 / 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm' aes-128-gcm)"
+  case "$SS_METHOD" in
+    aes-128-gcm|chacha20-ietf-poly1305|2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm) ;;
+    *) die '不支持此 SS 加密方式。' ;;
+  esac
+}
+configure_relay_outbound() {
+  local protocol address port password user='' auth
+  protocol="$(ask '落地协议: 1. Shadowsocks  2. SOCKS5' 1)"
+  case "$protocol" in 1|2) ;; *) die '落地协议只能选择 1 或 2。' ;; esac
+  address="$(ask_endpoint '落地节点公网 IP/域名（IPv6 不加方括号）')"
+  port="$(ask_port '落地外部端口（NAT 时填写映射端口）')"
+  if [ "$protocol" = 1 ]; then
+    choose_ss_method
+    password="$(ask '落地 SS 密码/密钥')"
+    [ -n "$password" ] || die 'SS 密码不能为空。'
+    RELAY_OUTBOUND="$(jq -cn --arg host "$address" --argjson port "$port" --arg method "$SS_METHOD" --arg password "$password" '
+      {protocol:"shadowsocks",settings:{servers:[{address:$host,port:$port,method:$method,password:$password}]}}')"
   else
-    cat > "$GENERATED_CONFIG" <<EOF
-{
-  "log": {"loglevel": "warning"},
-  "inbounds": [{
-    "tag": "${NODE_NAME}",
-    "listen": "0.0.0.0",
-    "port": ${LISTEN_PORT},
-    "protocol": "vless",
-    "settings": {"clients": [{"id": "${uuid}", "flow": "xtls-rprx-vision"}], "decryption": "none"},
-    "streamSettings": {
-      "network": "raw",
-      "security": "reality",
-      "realitySettings": {
-        "show": false,
-        "dest": "${SERVER_NAME}:443",
-        "xver": 0,
-        "serverNames": ["${SERVER_NAME}"],
-        "privateKey": "${private}",
-        "shortIds": ["${short_id}"]
-      }
-    }
-  }],
-  "outbounds": [{"protocol": "freedom"}]
-}
-EOF
+    echo 'SOCKS5 不加密中转到落地的连接；请使用可信专网或已有加密隧道。'
+    auth="$(ask 'SOCKS5 认证: 1. 用户名/密码  2. 无认证' 1)"
+    case "$auth" in
+      1)
+        user="$(ask '落地 SOCKS5 用户名')"
+        password="$(ask '落地 SOCKS5 密码')"
+        socks_credential_valid "$user" && socks_credential_valid "$password" ||
+          die 'SOCKS5 用户名和密码各需 1–255 字节，不能包含控制字符。' ;;
+      2) password='' ;;
+      *) die '认证方式只能选择 1 或 2。' ;;
+    esac
+    RELAY_OUTBOUND="$(jq -cn --arg host "$address" --argjson port "$port" --arg user "$user" --arg password "$password" '
+      {protocol:"socks",settings:{servers:[({address:$host,port:$port} +
+        (if $user!="" then {users:[{user:$user,pass:$password}]} else {} end))]}}')"
   fi
-  CLIENT_HOST="$(ask_endpoint '客户端连接地址（公网 IP/域名）' "$PUBLIC_HOST")"
-  LINK="vless://${uuid}@${CLIENT_HOST}:${PUBLIC_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SERVER_NAME}&fp=chrome&pbk=${public}&sid=${short_id}&type=tcp#${NODE_NAME}"
 }
-
+make_vless_config() {
+  local role="$1" uuid keys private='' public='' short_id=''
+  uuid="$("$XRAY_BIN" uuid)"
+  if [ "${SECURITY:-reality}" = reality ]; then
+    keys="$("$XRAY_BIN" x25519)"
+    private="$(printf '%s\n' "$keys" | reality_key_field private)"
+    public="$(printf '%s\n' "$keys" | reality_key_field public)"
+    printf '%s\n' "$private" | grep -Eq '^[A-Za-z0-9_-]{43}$' || die '无法提取 Reality 私钥。'
+    printf '%s\n' "$public" | grep -Eq '^[A-Za-z0-9_-]{43}$' || die '无法提取 Reality 公钥。'
+    short_id="$(rand_hex 8)"
+  fi
+  RELAY_OUTBOUND='{"protocol":"freedom"}'
+  if [ "$role" = relay ]; then configure_relay_outbound; fi
+  jq -n --arg name "$NODE_NAME" --argjson port "$LISTEN_PORT" --arg uuid "$uuid" \
+    --arg network "${TRANSPORT:-raw}" --arg security "${SECURITY:-reality}" --arg flow "${FLOW-xtls-rprx-vision}" \
+    --arg sni "$SERVER_NAME" --arg private "$private" --arg sid "$short_id" \
+    --arg path "${XHTTP_PATH:-}" --arg mode "${XHTTP_MODE:-auto}" --arg service "${GRPC_SERVICE:-}" \
+    --arg cert "${TLS_CERT:-}" --arg key "${TLS_KEY:-}" --argjson relay "$RELAY_OUTBOUND" '
+    {log:{loglevel:"warning"},inbounds:[{tag:$name,listen:"0.0.0.0",port:$port,protocol:"vless",
+      settings:{clients:[({id:$uuid} + (if $flow!="" then {flow:$flow} else {} end))],decryption:"none"},
+      streamSettings:({network:$network,security:$security} +
+        (if $security=="reality" then {realitySettings:{show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}
+         else {tlsSettings:{serverName:$sni,minVersion:"1.2",alpn:["h2","http/1.1"],certificates:[{certificateFile:$cert,keyFile:$key}]}} end) +
+        (if $network=="xhttp" then {xhttpSettings:{path:$path,mode:$mode}}
+         elif $network=="grpc" then {grpcSettings:{serviceName:$service}} else {} end))}],
+      outbounds:[$relay]}' > "$GENERATED_CONFIG"
+  CLIENT_HOST="$(ask_endpoint '客户端连接地址（公网 IP/域名）' "$PUBLIC_HOST")"
+  CLIENT_OUTBOUND="$(client_outbound "$(jq -c '.inbounds[0]' "$GENERATED_CONFIG")" "$CLIENT_HOST" "$PUBLIC_PORT")"
+  LINK="$(client_link "$CLIENT_OUTBOUND" "$NODE_NAME")"
+}
 make_landing_config() {
-  local password method client_host userinfo
-  password="$(rand_password)"
-  method="aes-128-gcm"
-  cat > "$GENERATED_CONFIG" <<EOF
-{
-  "log": {"loglevel": "warning"},
-  "inbounds": [{
-    "tag": "${NODE_NAME}",
-    "listen": "0.0.0.0",
-    "port": ${LISTEN_PORT},
-    "protocol": "shadowsocks",
-    "settings": {"method": "${method}", "password": "${password}", "network": "tcp"}
-  }],
-  "outbounds": [{"protocol": "freedom"}]
-}
-EOF
+  local password
+  choose_ss_method
+  case "$SS_METHOD" in
+    2022-blake3-aes-128-gcm) password="$(openssl rand -base64 16)" ;;
+    2022-blake3-aes-256-gcm) password="$(openssl rand -base64 32)" ;;
+    *) password="$(rand_password)" ;;
+  esac
+  jq -n --arg name "$NODE_NAME" --argjson port "$LISTEN_PORT" --arg method "$SS_METHOD" --arg password "$password" '
+    {log:{loglevel:"warning"},inbounds:[{tag:$name,listen:"0.0.0.0",port:$port,protocol:"shadowsocks",
+      settings:{method:$method,password:$password,network:"tcp"}}],outbounds:[{protocol:"freedom"}]}' > "$GENERATED_CONFIG"
   CLIENT_HOST="$(ask_endpoint '客户端连接地址（公网 IP/域名）' "$PUBLIC_HOST")"
-  userinfo="$(printf '%s' "${method}:${password}" | openssl base64 -A)"
-  LINK="ss://${userinfo}@${CLIENT_HOST}:${PUBLIC_PORT}#${NODE_NAME}"
-  echo "落地协议: Shadowsocks ${method}"
-  echo "SS 密码: ${password}"
+  CLIENT_OUTBOUND="$(client_outbound "$(jq -c '.inbounds[0]' "$GENERATED_CONFIG")" "$CLIENT_HOST" "$PUBLIC_PORT")"
+  LINK="$(client_link "$CLIENT_OUTBOUND" "$NODE_NAME")"
 }
 
 check_existing_config() {
@@ -725,6 +1009,7 @@ check_existing_config() {
 }
 
 name_available() {
+  [ ! -e "$XRAY_DIR/client-${1}.json" ] || return 1
   if [ -e "$XRAY_DIR/manager-state.json" ]; then
     jq -e --arg name "$1" '
       .nodes[$name] == null and .nodes[$name+"Out"] == null and
@@ -739,6 +1024,7 @@ name_available() {
 }
 
 port_available() {
+  if port_in_use "$1"; then return 1; fi
   if [ -e "$XRAY_DIR/manager-state.json" ]; then
     jq -e --argjson port "$1" '
       [.nodes[]?.inbound.port | . != $port] | all
@@ -781,8 +1067,13 @@ sync_reality_filters() {
     .outbounds = [(.outbounds // [])[] | select(((.tag // "") | owned) | not)] |
     .routing.rules = [(.routing.rules // [])[] |
       select((any(.inboundTag[]?; owned) or ((.outboundTag // "") | owned)) | not)] |
-    ([.inbounds[].port, $state[0].nodes[]?.inbound.port] | map(select(. != null))) as $reserved |
-    if any($reserved[]; type != "number") then error("Cannot allocate fallback port with port ranges") else . end |
+    .routing.domainStrategy = (.routing.domainStrategy // "AsIs") |
+    def ports:
+      if type=="number" then .
+      elif type=="string" then split(",")[] | split("-") | map(tonumber) |
+        if length==1 then .[0] else range(.[0];.[1]+1) end
+      else empty end;
+    ([.inbounds[].port, $state[0].nodes[]?.inbound.port] | map(ports)) as $reserved |
     [.inbounds[] | select(.protocol=="vless" and .streamSettings.security=="reality" and
       ((.tag // "") | test("^[A-Za-z][A-Za-z0-9]*$")))] as $nodes |
     reduce $nodes[] as $node ({config:., used:$reserved};
@@ -797,10 +1088,10 @@ sync_reality_filters() {
         .streamSettings.realitySettings.dest=("127.0.0.1:"+($port|tostring)) |
         del(.streamSettings.realitySettings.target) else . end) |
       .config.inbounds += [{tag:$tag,listen:"127.0.0.1",port:$port,protocol:"dokodemo-door",
-        settings:{address:$names[0],port:443,network:"tcp"},
-        sniffing:{enabled:true,destOverride:["tls"],routeOnly:true}}] |
+        settings:{address:"127.0.0.1",port:443,network:"tcp",followRedirect:false},
+        sniffing:{enabled:true,destOverride:["tls"],routeOnly:false}}] |
       .config.routing.rules = [
-        {type:"field",inboundTag:[$tag],domain:($names|map("full:"+.)),outboundTag:"reality-filter-direct"},
+        {type:"field",inboundTag:[$tag],domain:($names|map("full:"+.)),protocol:["tls"],network:"tcp",port:"443",outboundTag:"reality-filter-direct"},
         {type:"field",inboundTag:[$tag],outboundTag:"reality-filter-block"}
       ] + .config.routing.rules
     ) | .config |
@@ -812,7 +1103,8 @@ sync_reality_filters() {
 }
 
 stage_node_config() {
-  CANDIDATE_CONFIG="$(mktemp "$XRAY_DIR/.config-candidate.XXXXXX")"
+  STAGE_DIR="$(mktemp -d "$XRAY_DIR/.install.XXXXXX")"
+  CANDIDATE_CONFIG="$STAGE_DIR/config.json"
   if [ -e "$XRAY_DIR/config.json" ]; then
     merge_node_config "$XRAY_DIR/config.json" "$GENERATED_CONFIG" "$CANDIDATE_CONFIG"
   else
@@ -827,7 +1119,7 @@ stage_node_config() {
 }
 
 stage_node_state() {
-  CANDIDATE_STATE="$(mktemp "$XRAY_DIR/.state-candidate.XXXXXX")"
+  CANDIDATE_STATE="$STAGE_DIR/state.json"
   if [ -e "$XRAY_DIR/manager-state.json" ]; then
     cp "$XRAY_DIR/manager-state.json" "$CANDIDATE_STATE"
   else
@@ -837,14 +1129,30 @@ stage_node_state() {
     --arg sni "$SERVER_NAME" --slurpfile node "$CANDIDATE_CONFIG" '
     .nodes = (.nodes // {}) |
     .nodes[$name] = {inbound:($node[0].inbounds[] | select(.tag==$name)), disabled:false,
-      public_host:$host, public_port:$port, sni:$sni, max_connections:0}
+      public_host:$host, public_port:$port, sni:$sni, export_name:$name, max_connections:0}
   ' "$CANDIDATE_STATE" > "$WORK_DIR/node-state.json"
   mv "$WORK_DIR/node-state.json" "$CANDIDATE_STATE"
 }
 
 main() {
+  case "${1:-}" in
+    -h|--help)
+      printf '%s\n' 'Xray 节点工具：无参数运行交互菜单。' '只检查 Reality SNI: --check-sni 域名' '交互式优选 SNI: --select-sni'
+      exit 0 ;;
+    --select-sni)
+      [ "$#" -eq 1 ] || die '用法: --select-sni'
+      WORK_DIR="$(mktemp -d /tmp/xray-sni.XXXXXX)"
+      choose_reality_sni
+      printf '已选 SNI: %s\n' "$SERVER_NAME"
+      exit 0 ;;
+    --check-sni)
+      [ "$#" -eq 2 ] || die '用法: --check-sni 域名'
+      WORK_DIR="$(mktemp -d /tmp/xray-sni.XXXXXX)"
+      probe_sni "$2"
+      exit $? ;;
+  esac
+  [ "$#" -eq 0 ] || die '未知参数，请使用 --help。'
   need_root
-  validate_reality_server_name
   umask 077
   trusted_path "$XRAY_DIR" dir
   trusted_path "$XRAY_BIN" file
@@ -864,9 +1172,11 @@ main() {
   fi
   check_existing_config
   if [ -x "$XRAY_BIN" ]; then
+    XRAY_WAS_PRESENT=1
     echo "[2/6] 复用已安装的 Xray，不自动替换正在使用的程序。"
     "$XRAY_BIN" version | head -n1
   else
+    [ ! -e "$XRAY_BIN" ] || die "已有程序不可执行，未覆盖: $XRAY_BIN"
     download_xray
   fi
   echo "[3/6] 选择部署模式"
@@ -874,7 +1184,7 @@ main() {
   while :; do
     NODE_NAME="$(ask_node_name)"
     name_available "$NODE_NAME" && break
-    echo "名称或对应出口标签已存在，请使用其他名称。"
+    echo "名称、出口标签或客户端导出文件已存在，请使用其他名称。"
   done
   mode="$(ask '1. 直连模式  2. 中转模式' 1)"
   case "$mode" in 1|2) ;; *) die "模式只能是 1 或 2" ;; esac
@@ -890,13 +1200,13 @@ main() {
     esac
   fi
   case "$protocol" in
-    1) protocol_name="VLESS + Reality (xtls-rprx-vision)"; transport="TCP"; default_listen=443 ;;
+    1) choose_transport; transport="TCP"; default_listen=443 ;;
     ss) protocol_name="Shadowsocks (aes-128-gcm)"; transport="TCP"; default_listen=8388 ;;
     *) die "协议选择无效" ;;
   esac
   case "$role" in
     direct) role_name="直连"; route_name="本机直连公网" ;;
-    relay) role_name="中转"; route_name="转发到用户指定的 SS 落地节点" ;;
+    relay) role_name="中转"; route_name="转发到用户指定的 Shadowsocks / SOCKS5 落地节点" ;;
     landing) role_name="落地"; route_name="本机直连公网" ;;
   esac
   echo "已选角色: ${role_name}；协议: ${protocol_name}；传输: ${transport}"
@@ -916,14 +1226,17 @@ main() {
     *) die "网络类型只能是 1 或 2" ;;
   esac
   while ! port_available "$LISTEN_PORT"; do
-    echo "内部端口 ${LISTEN_PORT} 已被配置中的入站占用，请换一个端口。"
+    echo "内部端口 ${LISTEN_PORT} 已被现有监听器占用或被其他节点保留，请换一个端口。"
     LISTEN_PORT="$(ask_port '新的内部监听端口')"
     if [ "$network_mode" = 2 ]; then PUBLIC_PORT="$LISTEN_PORT"; fi
   done
   echo "部署参数: ${role_name} / ${protocol_name}"
   echo "本机监听 ${transport} ${LISTEN_PORT}；对外访问 ${transport} ${PUBLIC_PORT}"
   case "$protocol:$role" in
-    1:direct|1:relay) choose_reality_sni; make_vless_config "$role" ;;
+    1:direct|1:relay)
+      if [ "$SECURITY" = reality ]; then choose_reality_sni; else configure_tls; fi
+      configure_transport
+      make_vless_config "$role" ;;
     ss:landing) make_landing_config ;;
     *) die "无效的协议选择" ;;
   esac
@@ -937,27 +1250,41 @@ main() {
   sync_reality_filters "$CANDIDATE_CONFIG" "$WORK_DIR/filter-state.json" "$WORK_DIR/filtered-config.json"
   mv "$WORK_DIR/filtered-config.json" "$CANDIDATE_CONFIG"
   "$XRAY_BIN" run -test -format json -config "$CANDIDATE_CONFIG"
+  render_client xray "$CLIENT_OUTBOUND" "$NODE_NAME" > "$WORK_DIR/client.json"
+  "$XRAY_BIN" run -test -format json -config "$WORK_DIR/client.json"
   stage_node_state
+  trusted_path "$XRAY_DIR/client-${NODE_NAME}.json" file
+  [ ! -e "$XRAY_DIR/client-${NODE_NAME}.json" ] || die '该节点客户端导出文件已存在，请先更换名称或妥善保存旧文件。'
   if [ -e "$XRAY_DIR/config.json" ]; then
     PREVIOUS_CONFIG="$(mktemp "$XRAY_DIR/.previous-config.XXXXXX")"
-    cp "$XRAY_DIR/config.json" "$PREVIOUS_CONFIG"
+    cp -p "$XRAY_DIR/config.json" "$PREVIOUS_CONFIG"
   fi
-  mv "$CANDIDATE_CONFIG" "$XRAY_DIR/config.json"
-  CANDIDATE_CONFIG=""
+  if [ -e "$XRAY_DIR/manager-state.json" ]; then
+    cp -p "$XRAY_DIR/manager-state.json" "$WORK_DIR/previous-state"; STATE_WAS_PRESENT=1
+  fi
+  service_file_path
+  trusted_path "$SERVICE_FILE" file
+  if [ -e "$SERVICE_FILE" ]; then
+    PREVIOUS_SERVICE="$WORK_DIR/previous-service"
+    cp -p "$SERVICE_FILE" "$PREVIOUS_SERVICE"; SERVICE_WAS_PRESENT=1
+  fi
+  if service_action "$SERVICE_NAME" status >/dev/null 2>&1; then SERVICE_WAS_ACTIVE=1; fi
+  INSTALL_COMMIT=1
+  mv "$CANDIDATE_CONFIG" "$XRAY_DIR/config.json"; CANDIDATE_CONFIG=''
+  mv "$CANDIDATE_STATE" "$XRAY_DIR/manager-state.json"; CANDIDATE_STATE=''
   echo "[5/6] 注册 $INIT 服务..."
   write_service
-  if ! service_action "$SERVICE_NAME" restart >/dev/null 2>&1 &&
-     ! service_action "$SERVICE_NAME" start; then
-    if [ -n "$PREVIOUS_CONFIG" ]; then
-      cp "$PREVIOUS_CONFIG" "$XRAY_DIR/config.json"
-      service_action "$SERVICE_NAME" restart >/dev/null 2>&1 || true
-      die "启动失败，已恢复本次操作前的配置。"
-    fi
-    die "启动失败，请检查端口占用和服务配置。"
+  if ! service_action "$SERVICE_NAME" restart; then
+    die 'Xray 启动失败，请检查监听端口占用和服务日志。'
   fi
-  mv "$CANDIDATE_STATE" "$XRAY_DIR/manager-state.json"
-  CANDIDATE_STATE=""
+  sleep 1
+  service_action "$SERVICE_NAME" status >/dev/null 2>&1 || die 'Xray 启动后退出，请检查端口、证书权限与服务日志。'
+  if [ "$SERVICE_WAS_PRESENT" -eq 0 ]; then SERVICE_ENABLED_BY_INSTALL=1; service_enable "$SERVICE_NAME"; fi
+  CLIENT_EXPORT_STARTED=1
+  install -m 600 "$WORK_DIR/client.json" "$XRAY_DIR/client-${NODE_NAME}.json"
+  INSTALL_OK=1
   echo "[6/6] 完成"
+  echo "Xray 客户端配置: $XRAY_DIR/client-${NODE_NAME}.json（SOCKS5 127.0.0.1:10808，内含凭据）"
   echo
   echo "节点名称: ${NODE_NAME}"
   echo "角色: ${role_name}；协议: ${protocol_name}"
